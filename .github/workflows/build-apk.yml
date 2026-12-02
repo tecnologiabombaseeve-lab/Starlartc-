@@ -1,0 +1,139 @@
+name: Build and Sign Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install zip, unzip and 7z tools
+        run: sudo apt-get update && sudo apt-get install -y zip unzip p7zip-full
+
+      - name: Unpack archives and build clean APK structure
+        run: |
+          rm -rf /tmp/apk-dist /tmp/apk-work /tmp/apk-final
+          mkdir -p /tmp/apk-dist /tmp/apk-work /tmp/apk-final
+
+          # Copia o conteúdo do repositório para área temporária isolada
+          for item in ./*; do
+            base_item="$(basename "$item")"
+            case "$base_item" in
+              "META-INF" | "build-dist" | "build-work" | "README.md") continue ;;
+            esac
+            cp -r "$item" /tmp/apk-work/
+          done
+
+          # 1) Junta volumes divididos *.t0.001, *.t0.002... (ex: lib.zip.t0.001 + lib.zip.t0.002 -> lib.zip)
+          for first_part in $(ls /tmp/apk-work/*.t0.001 2>/dev/null); do
+            [ -e "$first_part" ] || continue
+            base_name="${first_part%.t0.001}"
+            cat "${base_name}".t0.* > "${base_name}"
+            rm -f "${base_name}".t0.*
+          done
+
+          # 2) Junta volumes divididos *.001, *.002...
+          for first_part in $(ls /tmp/apk-work/*.001 2>/dev/null); do
+            [ -e "$first_part" ] || continue
+            case "$first_part" in
+              *.t0.001) continue ;;
+            esac
+            base_name="${first_part%.001}"
+            cat "${base_name}".* > "${base_name}"
+            rm -f "${base_name}".[0-9][0-9][0-9]
+          done
+
+          # 3) Extrai todos os arquivos .zip e remove os .zip após extrair
+          for zip_file in /tmp/apk-work/*.zip; do
+            [ -f "$zip_file" ] || continue
+            7z x -y "$zip_file" -o/tmp/apk-work/ || unzip -o "$zip_file" -d /tmp/apk-work/
+            rm -f "$zip_file"
+          done
+
+          # Remove quaisquer sobras de partes ou zips
+          rm -f /tmp/apk-work/*.zip /tmp/apk-work/*.t0.* /tmp/apk-work/*.[0-9][0-9][0-9] 2>/dev/null || true
+
+          # 4) Corrige subpastas duplicadas caso existam (ex: lib/lib, assets/assets, res/res)
+          for folder in lib assets res; do
+            if [ -d "/tmp/apk-work/$folder/$folder" ]; then
+              cp -rf "/tmp/apk-work/$folder/$folder/"* "/tmp/apk-work/$folder/"
+              rm -rf "/tmp/apk-work/$folder/$folder"
+            fi
+          done
+
+          # Garante vulkan_render_tuning.json dentro de assets/ se estiver solto na raiz
+          if [ -f /tmp/apk-work/vulkan_render_tuning.json ]; then
+            mkdir -p /tmp/apk-work/assets
+            mv -f /tmp/apk-work/vulkan_render_tuning.json /tmp/apk-work/assets/vulkan_render_tuning.json
+          fi
+
+          # 5) Monta a estrutura limpa final do APK
+          for required_file in AndroidManifest.xml classes.dex resources.arsc; do
+            if [ -f "/tmp/apk-work/$required_file" ]; then
+              cp -f "/tmp/apk-work/$required_file" /tmp/apk-final/
+            fi
+          done
+
+          for required_dir in assets lib res; do
+            if [ -d "/tmp/apk-work/$required_dir" ]; then
+              cp -rf "/tmp/apk-work/$required_dir" /tmp/apk-final/
+            fi
+          done
+
+          # Permissões corretas para bibliotecas nativas (.so)
+          find /tmp/apk-final/lib -type f -exec chmod 755 {} + 2>/dev/null || true
+
+          echo "=== Pastas e arquivos prontos em /tmp/apk-final ==="
+          ls -lh /tmp/apk-final
+          find /tmp/apk-final/lib -type f -exec ls -lh {} + 2>/dev/null || true
+
+          # 6) Empacota o APK mantendo .so e resources.arsc sem compressão (-n) para o Android carregar direto
+          (cd /tmp/apk-final && zip -r -9 -n .so:.arsc /tmp/apk-dist/unsigned.apk .)
+          echo "=== Tamanho unsigned.apk ==="
+          ls -lh /tmp/apk-dist/unsigned.apk
+
+      - name: Generate keystore, create META-INF and sign APK
+        run: |
+          keytool -genkeypair -v \
+            -keystore /tmp/apk-dist/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          jarsigner -verbose \
+            -sigalg SHA256withRSA \
+            -digestalg SHA-256 \
+            -keystore /tmp/apk-dist/debug.keystore \
+            -storepass android \
+            -keypass android \
+            /tmp/apk-dist/unsigned.apk \
+            androiddebugkey
+
+          cp /tmp/apk-dist/unsigned.apk /tmp/apk-dist/game-signed.apk
+          jarsigner -verify -verbose /tmp/apk-dist/game-signed.apk | tail -n 20
+
+          echo "=== Estrutura final dentro de game-signed.apk ==="
+          unzip -l /tmp/apk-dist/game-signed.apk | grep -E "META-INF/|\.so$|classes\.dex|resources\.arsc|AndroidManifest\.xml|assets/|res/" | head -n 40 || true
+          ls -lh /tmp/apk-dist/game-signed.apk
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-apk
+          path: /tmp/apk-dist/game-signed.apk
