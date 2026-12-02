@@ -1,0 +1,93 @@
+name: Build and Sign Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install zip and unzip tools
+        run: sudo apt-get update && sudo apt-get install -y zip unzip
+
+      - name: Package unsigned APK
+        run: |
+          rm -rf build-dist build-work
+          mkdir -p build-dist build-work
+          cp -r . build-work/
+          rm -rf build-work/.git build-work/.github build-work/build-dist build-work/META-INF
+
+          # Reconstrói volumes divididos no formato *.t0.001, *.t0.002... (ex: lib.zip.t0.001)
+          for first_part in $(ls build-work/*.t0.001 2>/dev/null); do
+            base_name="${first_part%.t0.001}"
+            cat "${base_name}".t0.* > "${base_name}"
+            rm -f "${base_name}".t0.*
+          done
+
+          # Reconstrói volumes divididos no formato *.001, *.002...
+          for first_part in $(ls build-work/*.001 2>/dev/null); do
+            case "$first_part" in
+              *.t0.001) continue ;;
+            esac
+            base_name="${first_part%.001}"
+            cat "${base_name}".* > "${base_name}"
+            rm -f "${base_name}".[0-9][0-9][0-9]
+          done
+
+          # Extrai pacotes ZIP enviados (assets.zip, lib.zip, res.zip, folders.zip)
+          for zip_file in build-work/assets.zip build-work/lib.zip build-work/res.zip build-work/folders.zip; do
+            if [ -f "$zip_file" ]; then
+              unzip -o "$zip_file" -d build-work/
+              rm -f "$zip_file"
+            fi
+          done
+
+          # Garante que vulkan_render_tuning.json fica dentro de assets/ se enviado na raiz
+          if [ -f build-work/vulkan_render_tuning.json ]; then
+            mkdir -p build-work/assets
+            mv -f build-work/vulkan_render_tuning.json build-work/assets/vulkan_render_tuning.json
+          fi
+
+          (cd build-work && zip -r -9 ../build-dist/unsigned.apk .)
+
+      - name: Generate temporary keystore and sign APK
+        run: |
+          keytool -genkeypair -v \
+            -keystore build-dist/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          jarsigner -verbose \
+            -sigalg SHA256withRSA \
+            -digestalg SHA-256 \
+            -keystore build-dist/debug.keystore \
+            -storepass android \
+            -keypass android \
+            build-dist/unsigned.apk \
+            androiddebugkey
+
+          cp build-dist/unsigned.apk build-dist/game-signed.apk
+          jarsigner -verify -verbose build-dist/game-signed.apk
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-apk
+          path: build-dist/game-signed.apk
